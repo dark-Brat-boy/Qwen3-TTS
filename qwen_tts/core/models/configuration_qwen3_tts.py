@@ -400,6 +400,7 @@ class Qwen3TTSTalkerConfig(PretrainedConfig):
         spk_id=None,
         spk_is_dialect=None,
         codec_language_id=None,
+        decoder_backend="torch",
         **kwargs,
     ):
         super().__init__(
@@ -449,6 +450,10 @@ class Qwen3TTSTalkerConfig(PretrainedConfig):
         self.codec_bos_id = codec_bos_id
         self.spk_id = spk_id
         self.spk_is_dialect = spk_is_dialect
+        # Decoder backend selector for the main Talker decode hot path.
+        # "torch" keeps the stock PyTorch layer loop; "megakernel" routes single-token
+        # decode through the CUDA megakernel (RTX 5090 only). Default keeps local dev unchanged.
+        self.decoder_backend = decoder_backend
 
 
 class Qwen3TTSConfig(PretrainedConfig):

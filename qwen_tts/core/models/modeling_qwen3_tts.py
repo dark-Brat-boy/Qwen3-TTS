@@ -1571,6 +1571,8 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
     def __init__(self, config: Qwen3TTSTalkerConfig):
         super().__init__(config)
         self.model = Qwen3TTSTalkerModel(config)
+        from .talker_decoder_backend import build_talker_decoder_backend
+        self._decoder_backend = build_talker_decoder_backend(config, self.model)
         self.vocab_size = config.vocab_size
         self.text_projection = Qwen3TTSTalkerResizeMLP(
             config.text_hidden_size, config.text_hidden_size, config.hidden_size, config.hidden_act, bias=True
@@ -1679,6 +1681,8 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
                 return_dict_in_generate=True,
             )
             codec_ids = torch.cat((input_ids, predictor_result.sequences), dim=-1)
+            if getattr(self, "_frame_callback", None) is not None:
+                self._frame_callback(codec_ids)
             codec_hiddens = torch.cat(
                 [last_id_hidden]
                 + [self.code_predictor.get_input_embeddings()[i](predictor_result.sequences[..., i:i+1]) for i in range(self.config.num_code_groups - 1)],
@@ -1710,20 +1714,21 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
                 position_ids = position_ids.add(delta)
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
 
-        outputs: BaseModelOutputWithPast = self.model(
-            input_ids=None,
-            attention_mask=attention_mask,
+        is_prefill = inputs_embeds is not None and inputs_embeds.shape[1] > 1
+        backend_call = self._decoder_backend.prefill if is_prefill else self._decoder_backend.decode_step
+        backend_out = backend_call(
+            inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
+            cache_position=cache_position,
+            attention_mask=attention_mask,
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            cache_position=cache_position,
             **kwargs,
         )
 
-        hidden_states = outputs.last_hidden_state
+        hidden_states = backend_out.last_hidden
         logits = self.codec_head(hidden_states)
 
         loss = None
@@ -1734,9 +1739,9 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
         return Qwen3TTSTalkerOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
-            hidden_states=(outputs.hidden_states, codec_ids),
-            attentions=outputs.attentions,
+            past_key_values=backend_out.past_key_values,
+            hidden_states=(backend_out.hidden_states, codec_ids),
+            attentions=backend_out.attentions,
             past_hidden=hidden_states[:, -1:, :],
             generation_step=generation_step + 1,
             trailing_text_hidden=trailing_text_hidden,

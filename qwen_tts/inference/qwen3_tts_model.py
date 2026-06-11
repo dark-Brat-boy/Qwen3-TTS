@@ -839,6 +839,117 @@ class Qwen3TTSModel:
         return wavs, fs
 
 
+    def generate_custom_voice_streaming(
+        self,
+        text: str,
+        speaker: str,
+        language: Optional[str] = None,
+        instruct: Optional[str] = None,
+        frames_per_chunk: int = 12,
+        on_audio_chunk=None,
+        **kwargs,
+    ) -> int:
+        """
+        Streaming variant of `generate_custom_voice` for a single utterance (batch size 1).
+
+        Emits PCM chunks via `on_audio_chunk(pcm: np.ndarray, sr: int)` as codec frames are
+        decoded, instead of returning the full waveform at the end.
+
+        Streaming decode strategy (reuses `speech_tokenizer.decode()` unchanged):
+        - Buffer `frames_per_chunk` newly generated codec frames.
+        - Prepend the previous 25 frames as left context (matching the vocoder's
+          `chunked_decode` `left_context_size=25`), decode, then trim the PCM that
+          corresponds to those context frames. This preserves boundary fidelity without
+          touching the tokenizer/vocoder internals (accepts re-decoding the context each call).
+
+        Args:
+            text: Text to synthesize.
+            speaker: Speaker name (validated like `generate_custom_voice`).
+            language: Language; defaults to "Auto".
+            instruct: Optional instruction (ignored for the 0.6B model).
+            frames_per_chunk: Number of new codec frames per emitted audio chunk (latency knob).
+            on_audio_chunk: Callable invoked as `on_audio_chunk(pcm, sr)` for each chunk.
+            **kwargs: Forwarded to the underlying generation (sampling params, max_new_tokens, ...).
+
+        Returns:
+            int: The audio sample rate (Hz).
+        """
+        if self.model.tts_model_type != "custom_voice":
+            raise ValueError(
+                f"model with \ntokenizer_type: {self.model.tokenizer_type}\n"
+                f"tts_model_size: {self.model.tts_model_size}\n"
+                f"tts_model_type: {self.model.tts_model_type}\n"
+                "does not support generate_custom_voice_streaming, Please check Model Card or Readme for more details."
+            )
+
+        language = language or "Auto"
+        self._validate_languages([language])
+        self._validate_speakers([speaker])
+
+        L = 25  # == chunked_decode left_context_size
+        ups = self.model.speech_tokenizer.get_decode_upsample_rate()
+        eos = self.model.config.talker_config.codec_eos_token_id
+        sr = self.model.speech_tokenizer.get_output_sample_rate()
+
+        pending: List[torch.Tensor] = []
+        state = {"context": None, "done": False}
+
+        def _emit():
+            if not pending:
+                return
+            new = torch.stack(pending, dim=0)  # (k, num_code_groups)
+            pending.clear()
+            if state["context"] is None:
+                codes_in = new
+                n_ctx = 0
+            else:
+                codes_in = torch.cat([state["context"], new], dim=0)
+                n_ctx = state["context"].shape[0]
+            wavs, _ = self.model.speech_tokenizer.decode([{"audio_codes": codes_in}])
+            pcm = wavs[0][n_ctx * ups:]
+            state["context"] = codes_in[-L:]
+            if on_audio_chunk is not None and pcm.shape[0] > 0:
+                on_audio_chunk(pcm, sr)
+
+        def _frame_callback(codec_ids):  # codec_ids: (1, num_code_groups)
+            if state["done"]:
+                return
+            frame = codec_ids[0]
+            if int(frame[0]) == eos:
+                state["done"] = True
+                _emit()
+                return
+            pending.append(frame)
+            if len(pending) >= frames_per_chunk:
+                _emit()
+
+        input_ids = self._tokenize_texts([self._build_assistant_text(text)])
+
+        if self.model.tts_model_size in "0b6" or not instruct:
+            instruct_ids: List[Optional[torch.Tensor]] = [None]
+        else:
+            instruct_ids = [self._tokenize_texts([self._build_instruct_text(instruct)])[0]]
+
+        gen_kwargs = self._merge_generate_kwargs(**kwargs)
+
+        self.model.talker._frame_callback = _frame_callback
+        try:
+            self.model.generate(
+                input_ids=input_ids,
+                instruct_ids=instruct_ids,
+                languages=[language],
+                speakers=[speaker],
+                non_streaming_mode=True,
+                **gen_kwargs,
+            )
+            if not state["done"]:
+                _emit()
+        finally:
+            self.model.talker._frame_callback = None
+
+        return sr
+
+
     def get_supported_speakers(self) -> Optional[List[str]]:
         """
         List supported speaker names for the current model.
